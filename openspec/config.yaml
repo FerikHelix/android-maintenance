@@ -1,0 +1,49 @@
+schema: spec-enchanted
+
+# Project context (optional)
+# Add only constraints that should guide OpenSpec artifacts and workflows.
+# Include constraints an agent cannot infer by reading the code.
+# Keep general project documentation and discoverable codebase facts out.
+# Example:
+#   context: |
+#     Designs and tasks must cover Windows, macOS, and Linux
+#     Write all artifacts in Spanish
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing
+
+context: |
+  # Purpose
+  Android phone maintenance TUI for Linux desktop, written in Rust, operating over USB ADB.
+  # Stack (proposed)
+  Rust, ratatui + crossterm; ADB CLI via ~/Android/Sdk/platform-tools/adb; no device-side app.
+  # Commands (proposed)
+  cargo build / cargo test / cargo clippy -- -D warnings / cargo fmt --check
+  # Conventions / risk
+  ADB commands isolated behind a testable layer; destructive actions require explicit confirmation.
+  Risk: uninstalling apps or clearing data on a real device is hard to undo; system Rust toolchain not yet installed on this machine (guess: rustup needed).
+
+operations:
+  archive:
+    guidance:
+      - For changes using the spec-enchanted schema, read review.md first. If it is missing, its verdict is BLOCKED, or its approval is pending, tell the user and recommend finishing the review before archiving.
+      - For changes using the spec-enchanted schema, never pass --yes to openspec archive while the Review gate task is unchecked.
