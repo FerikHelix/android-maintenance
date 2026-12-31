@@ -6,11 +6,12 @@ Terminal UI to maintain an Android phone over USB ADB. Built in Rust with Ratatu
 
 ## Features
 
-- **Device picker** — finds `adb`, lists devices with state guidance (`unauthorized`, `offline`, `no permissions`), pins every command to the selected serial.
+- **Tabbed TUI shell** — top bar with the selected serial/ROM, device-aware tabs (Apps, Optimize, MIUI only on Xiaomi), bordered panels, status footer, `?` Help, and `s` session History.
+- **Device picker** — finds `adb`, lists devices with state badges and guidance (`unauthorized`, `offline`, `no permissions`), pins every command to the selected serial.
 - **Apps** — filter/search user, system, and restorable packages; uninstall user apps; debloat/restore system apps for the current user only.
 - **Optimize** — storage/RAM overview, trim caches, stop background apps, animation scales, stay-awake-while-charging, don't-keep-activities, reset tweaks.
-- **MIUI tools** — detects Xiaomi/Redmi/POCO MIUI or HyperOS; toggles MIUI Optimization; curated debloat presets with preview, confirmation, and per-package results. HyperOS is read-only.
-- **Safety** — every mutating action requires confirmation naming the device, target, and consequence; Cancel is the default; one action runs at a time; errors and per-package results stay readable; the app never reboots the phone.
+- **MIUI tools** — detects Xiaomi/Redmi/POCO MIUI or HyperOS; toggles MIUI Optimization; curated debloat presets with preview, confirmation, progress bar, and per-package results. HyperOS is read-only.
+- **Safety** — every mutating action requires confirmation naming the device, target, and consequence; Cancel is the default; one action runs at a time; errors and full results stay readable in History; the app never reboots the phone.
 
 ## Requirements
 
@@ -33,18 +34,18 @@ Prebuilt Linux binary: [Releases](https://github.com/FerikHelix/android-maintena
 
 ## Keys
 
-Global: arrows or `j`/`k` move, `Enter` select/activate, `Esc` back/cancel, `R` refresh current view, `d` change device, `q` quit (blocked while an action runs), `s` open the full status view when the banner is truncated.
+Global: arrows or `j`/`k` move, `Tab`/`Shift-Tab` switch tabs on shell screens, `?` Help, `s` History, `R` refresh current view, `d` change device, `q` quit (blocked while an action runs), `Enter` select/activate, `Esc` back/cancel.
 
 | Screen | Keys |
 |---|---|
-| Picker | `Up/Down` or `k/j` select, `Enter` connect (authorized only), `R` refresh, `q` quit |
-| Main | `Up/Down` or `k/j` select, `Enter` open, `d` change device, `q` quit |
-| Apps | `/` search (`Enter`/`Esc` finish, `Backspace` delete), `t` cycle type filter, `u` uninstall user app / debloat system app, `r` restore restorable app, `R` refresh, `Esc` back |
-| Optimize | `Enter` change selected tweak, `c` trim caches, `b` stop background apps, `x` reset tweaks, `R` refresh, `Esc` back |
-| MIUI | `Enter` toggle MIUI Optimization or open category preview, `R` refresh, `Esc` back |
-| MIUI preview | `Enter` apply preset (when available), `R` refresh, `Esc` back |
-| Confirmation | `Left`/`Right`/`Tab` switch button (Cancel focused by default), `Enter` activate, `Esc` cancel, `Up/Down` or `j/k` scroll package list |
-| Status detail | `Up/Down` or `j/k` scroll, `Esc`/`s`/`Enter` close, `q` quit |
+| Picker | `Up/Down` or `k/j` select, `Enter` connect (authorized only), `R` refresh, `?` Help, `s` History, `q` quit |
+| Apps | `Up/Down` or `k/j` select, `/` search (`Enter`/`Esc` finish, `Backspace` delete), `t` cycle type filter, `u` uninstall user app / debloat system app, `r` restore restorable app, `R` refresh |
+| Optimize | `Up/Down` or `k/j` select tweak, `Enter` change, `c` trim caches, `b` stop background apps, `x` reset tweaks, `R` refresh, `Esc` back to Apps |
+| MIUI | `Up/Down` or `k/j` select, `Enter` toggle MIUI Optimization / open category preview, `R` refresh, `Esc` back to Apps (HyperOS is read-only) |
+| MIUI preview | `Up/Down` or `k/j` scroll, `Enter` apply preset (when available), `R` refresh, `Esc` back |
+| Confirmation | `Left`/`Right`/`Tab` switch button (Cancel focused by default), `Enter` activate, `Esc` cancel, `Up/Down` or `j/k` scroll dialog/package list |
+| Help (`?`) | `Up/Down` or `j/k` scroll, `PageUp`/`PageDown` page, `Esc`/`?`/`Enter` close, `q` quit |
+| History (`s`) | `Up/Down` or `j/k` scroll, `PageUp`/`PageDown` page, `Esc`/`s`/`Enter` close, `q` quit; opens at the newest entry |
 
 ## Safety and rollback
 

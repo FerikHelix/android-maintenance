@@ -46,6 +46,9 @@ fn map_key(code: KeyCode) -> Option<Key> {
         KeyCode::Esc => Some(Key::Esc),
         KeyCode::Backspace => Some(Key::Backspace),
         KeyCode::Tab => Some(Key::Tab),
+        KeyCode::BackTab => Some(Key::BackTab),
+        KeyCode::PageUp => Some(Key::PageUp),
+        KeyCode::PageDown => Some(Key::PageDown),
         KeyCode::Char(ch) => Some(Key::Char(ch)),
         _ => None,
     }
@@ -78,6 +81,9 @@ fn run(adb_path: PathBuf) -> io::Result<()> {
 
     let runner: Arc<dyn AdbRunner> = Arc::new(StdAdbRunner::new(adb_path));
     let mut app = App::new(runner);
+    if let Ok((width, height)) = crossterm::terminal::size() {
+        app.set_viewport(width, height);
+    }
 
     loop {
         app.poll();
@@ -92,8 +98,8 @@ fn run(adb_path: PathBuf) -> io::Result<()> {
                         app.handle_key(mapped);
                     }
                 }
-                Event::Resize(_, _) => {
-                    // The next loop iteration redraws at the new size.
+                Event::Resize(width, height) => {
+                    app.set_viewport(width, height);
                 }
                 _ => {}
             }
@@ -147,6 +153,18 @@ mod tests {
         assert_eq!(
             map_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             Some(Key::Enter)
+        );
+        assert_eq!(
+            map_key_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            Some(Key::BackTab)
+        );
+        assert_eq!(
+            map_key_event(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)),
+            Some(Key::PageUp)
+        );
+        assert_eq!(
+            map_key_event(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+            Some(Key::PageDown)
         );
         assert_eq!(
             map_key_event(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)),

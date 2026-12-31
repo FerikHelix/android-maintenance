@@ -19,6 +19,11 @@ use crate::optimize::{
 pub const HYPEROS_READ_ONLY_NOTICE: &str =
     "MIUI-only actions are unavailable on HyperOS; this panel is read-only.";
 
+/// Animated busy spinner frames.
+pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Maximum number of status entries kept for the session.
+pub const HISTORY_LIMIT: usize = 200;
+
 /// Terminal-independent key events consumed by [`App::handle_key`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -31,34 +36,45 @@ pub enum Key {
     Backspace,
     Char(char),
     Tab,
+    BackTab,
+    PageUp,
+    PageDown,
 }
 
 /// Top-level screens of the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Picker,
-    Main,
     Apps,
     Optimize,
     Miui,
     MiuiPreview,
 }
 
-/// Entries available on the main view.
+/// Tabs available in the device-aware shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MainSection {
+pub enum Tab {
     Apps,
     Optimize,
     Miui,
 }
 
-impl MainSection {
-    /// User-facing label of the section.
+impl Tab {
+    /// User-facing label of the tab.
     pub fn label(self) -> &'static str {
         match self {
             Self::Apps => "Apps",
             Self::Optimize => "Optimize",
             Self::Miui => "MIUI",
+        }
+    }
+
+    /// Screen displayed when this tab is active.
+    pub fn screen(self) -> Screen {
+        match self {
+            Self::Apps => Screen::Apps,
+            Self::Optimize => Screen::Optimize,
+            Self::Miui => Screen::Miui,
         }
     }
 }
@@ -228,7 +244,7 @@ enum TrimCachesOutcome {
 }
 
 enum WorkerMessage {
-    Progress(String),
+    Progress(PresetProgress),
     Done(WorkerOutcome),
 }
 
@@ -264,6 +280,8 @@ enum WorkerOutcome {
 
 struct BusyState {
     text: String,
+    progress: Option<PresetProgress>,
+    tick: u64,
     rx: Receiver<WorkerMessage>,
 }
 
@@ -274,8 +292,13 @@ pub struct App {
     should_quit: bool,
     busy: Option<BusyState>,
     status: Option<StatusBanner>,
-    status_detail: bool,
-    status_scroll: usize,
+    history: Vec<StatusBanner>,
+    history_open: bool,
+    history_scroll: usize,
+    help_open: bool,
+    help_scroll: usize,
+    viewport_width: u16,
+    viewport_height: u16,
     confirm: Option<ConfirmDialog>,
     confirm_scroll: usize,
 
@@ -286,7 +309,6 @@ pub struct App {
     selected: Option<SelectedDevice>,
     rom_info: Option<RomInfo>,
     rom_error: Option<String>,
-    main_selection: usize,
 
     apps_inventory: Option<AppInventory>,
     apps_filter: AppFilter,
@@ -316,8 +338,13 @@ impl App {
             should_quit: false,
             busy: None,
             status: None,
-            status_detail: false,
-            status_scroll: 0,
+            history: Vec::new(),
+            history_open: false,
+            history_scroll: 0,
+            help_open: false,
+            help_scroll: 0,
+            viewport_width: 80,
+            viewport_height: 24,
             confirm: None,
             confirm_scroll: 0,
             picker_devices: Vec::new(),
@@ -326,7 +353,6 @@ impl App {
             selected: None,
             rom_info: None,
             rom_error: None,
-            main_selection: 0,
             apps_inventory: None,
             apps_filter: AppFilter::default(),
             apps_view: FilterResult::EmptyInventory,
@@ -349,6 +375,9 @@ impl App {
 
     /// Drain worker progress/results without blocking. Call often from the UI loop.
     pub fn poll(&mut self) {
+        if let Some(busy) = self.busy.as_mut() {
+            busy.tick = busy.tick.wrapping_add(1);
+        }
         loop {
             let mut next = None;
             let mut disconnected = false;
@@ -363,13 +392,14 @@ impl App {
             }
             if disconnected {
                 self.busy = None;
-                self.status = Some(StatusBanner::failure("Action worker stopped unexpectedly."));
+                self.set_status(StatusBanner::failure("Action worker stopped unexpectedly."));
                 break;
             }
             match next.expect("message when not disconnected") {
-                WorkerMessage::Progress(text) => {
+                WorkerMessage::Progress(progress) => {
                     if let Some(busy) = self.busy.as_mut() {
-                        busy.text = text;
+                        busy.text = progress.message.clone();
+                        busy.progress = Some(progress);
                     }
                 }
                 WorkerMessage::Done(outcome) => {
@@ -384,7 +414,7 @@ impl App {
     pub fn handle_key(&mut self, key: Key) {
         if self.busy.is_some() {
             if key == Key::Char('q') {
-                self.status = Some(StatusBanner::info(
+                self.set_status(StatusBanner::info(
                     "Quit blocked: waiting for action to finish.",
                 ));
             }
@@ -398,26 +428,56 @@ impl App {
             self.handle_search_key(key);
             return;
         }
-        if self.status_detail {
-            self.handle_status_detail_key(key);
+        if self.help_open {
+            self.handle_help_key(key);
             return;
         }
-        if key == Key::Char('s') && self.status.is_some() {
-            self.status_detail = true;
-            self.status_scroll = 0;
+        if self.history_open {
+            self.handle_history_key(key);
+            return;
+        }
+        if key == Key::Char('?') {
+            self.help_open = true;
+            self.help_scroll = 0;
+            return;
+        }
+        if key == Key::Char('s') && !self.history.is_empty() {
+            self.history_open = true;
+            self.history_scroll = self.history_scroll_max();
             return;
         }
         if key == Key::Char('q') {
             self.should_quit = true;
             return;
         }
+        if matches!(key, Key::Tab | Key::BackTab) && self.screen != Screen::Picker {
+            self.cycle_tab(key);
+            return;
+        }
         match self.screen {
             Screen::Picker => self.handle_picker_key(key),
-            Screen::Main => self.handle_main_key(key),
             Screen::Apps => self.handle_apps_key(key),
             Screen::Optimize => self.handle_optimize_key(key),
             Screen::Miui => self.handle_miui_key(key),
             Screen::MiuiPreview => self.handle_miui_preview_key(key),
+        }
+    }
+
+    /// Update the viewport size used for overlay scroll clamping.
+    pub fn set_viewport(&mut self, width: u16, height: u16) {
+        self.viewport_width = width.max(1);
+        self.viewport_height = height.max(1);
+        self.help_scroll = self.help_scroll.min(self.help_scroll_max());
+        if self.history_open {
+            self.history_scroll = self.history_scroll.min(self.history_scroll_max());
+        }
+    }
+
+    fn set_status(&mut self, banner: StatusBanner) {
+        self.status = Some(banner.clone());
+        self.history.push(banner);
+        if self.history.len() > HISTORY_LIMIT {
+            self.history.remove(0);
         }
     }
 
@@ -441,18 +501,45 @@ impl App {
         self.busy.as_ref().map(|busy| busy.text.as_str())
     }
 
+    /// Current animated spinner glyph while an action is running.
+    pub fn busy_spinner(&self) -> Option<&'static str> {
+        self.busy
+            .as_ref()
+            .map(|busy| SPINNER_FRAMES[(busy.tick as usize) % SPINNER_FRAMES.len()])
+    }
+
+    /// Structured preset progress while a preset apply is running.
+    pub fn busy_progress(&self) -> Option<&PresetProgress> {
+        self.busy.as_ref().and_then(|busy| busy.progress.as_ref())
+    }
+
     pub fn status(&self) -> Option<&StatusBanner> {
         self.status.as_ref()
     }
 
-    /// Whether the scrollable full-status detail view is open.
-    pub fn status_detail_open(&self) -> bool {
-        self.status_detail && self.status.is_some()
+    /// Session status history, oldest first.
+    pub fn history(&self) -> &[StatusBanner] {
+        &self.history
     }
 
-    /// Current scroll offset of the status detail view.
-    pub fn status_scroll(&self) -> usize {
-        self.status_scroll
+    /// Whether the Help overlay is open.
+    pub fn help_open(&self) -> bool {
+        self.help_open
+    }
+
+    /// Current Help overlay scroll offset in wrapped lines.
+    pub fn help_scroll(&self) -> usize {
+        self.help_scroll
+    }
+
+    /// Whether the History overlay is open.
+    pub fn history_open(&self) -> bool {
+        self.history_open
+    }
+
+    /// Current History overlay scroll offset in wrapped lines.
+    pub fn history_scroll(&self) -> usize {
+        self.history_scroll
     }
 
     pub fn confirmation(&self) -> Option<&ConfirmDialog> {
@@ -500,21 +587,38 @@ impl App {
         self.selected.as_ref().map(|device| device.serial.as_str())
     }
 
-    /// Main-view sections available for the current device.
-    pub fn main_sections(&self) -> Vec<MainSection> {
-        let mut sections = vec![MainSection::Apps, MainSection::Optimize];
+    /// Tabs available for the selected device.
+    pub fn available_tabs(&self) -> Vec<Tab> {
+        let mut tabs = vec![Tab::Apps, Tab::Optimize];
         if self.rom_info.as_ref().is_some_and(RomInfo::is_xiaomi) {
-            sections.push(MainSection::Miui);
+            tabs.push(Tab::Miui);
         }
-        sections
+        tabs
     }
 
-    pub fn main_selection(&self) -> usize {
-        self.main_selection
+    /// Active shell tab, if the app is on a shell screen.
+    pub fn active_tab(&self) -> Option<Tab> {
+        match self.screen {
+            Screen::Picker => None,
+            Screen::Apps => Some(Tab::Apps),
+            Screen::Optimize => Some(Tab::Optimize),
+            Screen::Miui | Screen::MiuiPreview => Some(Tab::Miui),
+        }
     }
 
-    pub fn main_selected_section(&self) -> Option<MainSection> {
-        self.main_sections().get(self.main_selection).copied()
+    fn overlay_content_height(&self) -> usize {
+        self.viewport_height.saturating_sub(3).max(1) as usize
+    }
+
+    fn help_scroll_max(&self) -> usize {
+        let width = self.viewport_width.saturating_sub(2) as usize;
+        crate::ui::help_line_count(width).saturating_sub(self.overlay_content_height())
+    }
+
+    fn history_scroll_max(&self) -> usize {
+        let width = self.viewport_width.saturating_sub(2) as usize;
+        crate::ui::history_line_count(&self.history, width)
+            .saturating_sub(self.overlay_content_height())
     }
 
     pub fn rom_info(&self) -> Option<&RomInfo> {
@@ -676,10 +780,19 @@ impl App {
                 hint("text", "edit query"),
             ];
         }
-        if self.status_detail {
+        if self.help_open {
             return vec![
-                hint("Up/Down or k/j", "scroll status detail"),
-                hint("Esc/s/Enter", "close status detail"),
+                hint("Up/Down or k/j", "scroll help"),
+                hint("PageUp/PageDown", "page help"),
+                hint("Esc/?/Enter", "close help"),
+                hint("q", "quit"),
+            ];
+        }
+        if self.history_open {
+            return vec![
+                hint("Up/Down or k/j", "scroll history"),
+                hint("PageUp/PageDown", "page history"),
+                hint("Esc/s/Enter", "close history"),
                 hint("q", "quit"),
             ];
         }
@@ -688,12 +801,7 @@ impl App {
                 hint("Up/Down or k/j", "select device"),
                 hint("Enter", "connect to device"),
                 hint("R", "refresh devices"),
-                hint("q", "quit"),
-            ],
-            Screen::Main => vec![
-                hint("Up/Down or k/j", "select section"),
-                hint("Enter", "open section"),
-                hint("d", "change device"),
+                hint("?", "help"),
                 hint("q", "quit"),
             ],
             Screen::Apps => vec![
@@ -703,8 +811,9 @@ impl App {
                 hint("u", "uninstall user app / debloat system app"),
                 hint("r", "restore debloated app"),
                 hint("R", "refresh inventory"),
-                hint("Esc", "back"),
+                hint("Tab/Shift-Tab", "switch tab"),
                 hint("d", "change device"),
+                hint("?", "help"),
                 hint("q", "quit"),
             ],
             Screen::Optimize => vec![
@@ -714,8 +823,10 @@ impl App {
                 hint("b", "stop background apps"),
                 hint("x", "reset tweaks"),
                 hint("R", "refresh"),
-                hint("Esc", "back"),
+                hint("Tab/Shift-Tab", "switch tab"),
+                hint("Esc", "back to Apps"),
                 hint("d", "change device"),
+                hint("?", "help"),
                 hint("q", "quit"),
             ],
             Screen::Miui => {
@@ -724,15 +835,19 @@ impl App {
                         hint("Up/Down or k/j", "select row"),
                         hint("Enter", "toggle MIUI Optimization / open preview"),
                         hint("R", "refresh"),
-                        hint("Esc", "back"),
+                        hint("Tab/Shift-Tab", "switch tab"),
+                        hint("Esc", "back to Apps"),
                         hint("d", "change device"),
+                        hint("?", "help"),
                         hint("q", "quit"),
                     ]
                 } else {
                     vec![
                         hint("Up/Down or k/j", "select row"),
-                        hint("Esc", "back"),
+                        hint("Tab/Shift-Tab", "switch tab"),
+                        hint("Esc", "back to Apps"),
                         hint("d", "change device"),
+                        hint("?", "help"),
                         hint("q", "quit"),
                     ]
                 }
@@ -747,14 +862,16 @@ impl App {
                 }
                 hints.extend([
                     hint("Esc", "back to MIUI"),
+                    hint("Tab/Shift-Tab", "switch tab"),
                     hint("d", "change device"),
+                    hint("?", "help"),
                     hint("q", "quit"),
                 ]);
                 hints
             }
         };
-        if self.status.is_some() {
-            hints.push(hint("s", "view full status"));
+        if !self.history.is_empty() {
+            hints.push(hint("s", "history"));
         }
         hints
     }
@@ -987,6 +1104,8 @@ impl App {
         });
         self.busy = Some(BusyState {
             text: format!("{}: {}", action.into(), target.into()),
+            progress: None,
+            tick: 0,
             rx,
         });
     }
@@ -1105,6 +1224,10 @@ impl App {
         self.status = None;
         self.picker_error = None;
         self.picker_selection = 0;
+        self.help_open = false;
+        self.help_scroll = 0;
+        self.history_open = false;
+        self.history_scroll = 0;
         self.dispatch_devices_refresh(false);
     }
 
@@ -1112,7 +1235,6 @@ impl App {
         self.selected = None;
         self.rom_info = None;
         self.rom_error = None;
-        self.main_selection = 0;
         self.apps_inventory = None;
         self.apps_filter = AppFilter::default();
         self.apps_view = FilterResult::EmptyInventory;
@@ -1130,8 +1252,10 @@ impl App {
         self.miui_error = None;
         self.confirm = None;
         self.confirm_scroll = 0;
-        self.status_detail = false;
-        self.status_scroll = 0;
+        self.help_open = false;
+        self.help_scroll = 0;
+        self.history_open = false;
+        self.history_scroll = 0;
     }
 
     fn handle_device_disconnect(&mut self, err: AdbError) {
@@ -1144,17 +1268,22 @@ impl App {
         self.picker_devices.clear();
         self.picker_selection = 0;
         self.picker_error = None;
-        self.status = Some(StatusBanner::failure(message));
+        self.set_status(StatusBanner::failure(message));
         self.dispatch_devices_refresh(false);
     }
 
     fn clear_stale_failure_after_refresh(&mut self, success_message: &str) {
+        // A ROM/MIUI detection failure stays visible until the device changes;
+        // a successful app refresh must not hide why MIUI is unavailable.
+        if self.rom_error.is_some() {
+            return;
+        }
         if self
             .status
             .as_ref()
             .is_some_and(|banner| banner.kind == StatusKind::Failure)
         {
-            self.status = Some(StatusBanner::success(success_message));
+            self.set_status(StatusBanner::success(success_message));
         }
     }
 
@@ -1181,7 +1310,7 @@ impl App {
                         self.handle_device_disconnect(err);
                     } else {
                         self.apps_error = Some(err.to_string());
-                        self.status = Some(StatusBanner::failure(format!(
+                        self.set_status(StatusBanner::failure(format!(
                             "Failed to refresh apps: {err}"
                         )));
                     }
@@ -1196,14 +1325,13 @@ impl App {
                     if matches!(err, AdbError::Disconnected { .. }) {
                         self.handle_device_disconnect(err);
                     } else {
-                        self.status =
-                            Some(StatusBanner::failure(format!("{failure_context}: {err}")));
+                        self.set_status(StatusBanner::failure(format!("{failure_context}: {err}")));
                     }
                 }
                 AppMutationOutcome::Succeeded { refresh } => match refresh {
                     Ok(inventory) => {
                         self.set_apps_inventory(inventory);
-                        self.status = Some(StatusBanner::success(success_message));
+                        self.set_status(StatusBanner::success(success_message));
                     }
                     Err(err) => {
                         let detail = err.to_string();
@@ -1213,7 +1341,7 @@ impl App {
                                 "{success_message} Warning: refreshing the app list failed: {detail}. Returning to the device picker."
                             ));
                         } else {
-                            self.status = Some(StatusBanner::success(format!(
+                            self.set_status(StatusBanner::success(format!(
                                 "{success_message} Warning: refreshing the app list failed: {detail}"
                             )));
                         }
@@ -1227,7 +1355,7 @@ impl App {
                     self.clamp_optimize_selection();
                     if let Some(error) = data.error {
                         self.optimize_error = Some(error.clone());
-                        self.status = Some(StatusBanner::failure(format!(
+                        self.set_status(StatusBanner::failure(format!(
                             "Some optimize data could not be refreshed: {error}"
                         )));
                     } else {
@@ -1250,7 +1378,7 @@ impl App {
                                 set_tweak_field(tweaks, kind, Metric::Unavailable(detail.clone()));
                             }
                         }
-                        self.status = Some(StatusBanner::failure(format!(
+                        self.set_status(StatusBanner::failure(format!(
                             "Failed to refresh optimize data: {detail}"
                         )));
                     }
@@ -1263,7 +1391,7 @@ impl App {
                 TrimCachesOutcome::Succeeded { stats } => match stats {
                     Ok(stats) => {
                         self.optimize_stats = Some(stats);
-                        self.status = Some(StatusBanner::success(
+                        self.set_status(StatusBanner::success(
                             "App caches trimmed; storage overview refreshed.",
                         ));
                     }
@@ -1285,7 +1413,7 @@ impl App {
                                 "App caches trimmed, but refreshing storage stats failed: {detail}. Returning to the device picker."
                             ));
                         } else {
-                            self.status = Some(StatusBanner::success(format!(
+                            self.set_status(StatusBanner::success(format!(
                                 "App caches trimmed. Warning: refreshing storage stats failed: {detail}"
                             )));
                         }
@@ -1294,7 +1422,7 @@ impl App {
             },
             WorkerOutcome::StopBackgroundApps(result) => match result {
                 Ok(()) => {
-                    self.status = Some(StatusBanner::success("Background apps stopped."));
+                    self.set_status(StatusBanner::success("Background apps stopped."));
                 }
                 Err(err) => self.apply_action_error("Failed to stop background apps", err),
             },
@@ -1329,7 +1457,7 @@ impl App {
                                 ),
                                 Metric::Unavailable(error) => {
                                     self.miui_error = Some(error.clone());
-                                    self.status = Some(StatusBanner::failure(format!(
+                                    self.set_status(StatusBanner::failure(format!(
                                         "MIUI Optimization unavailable: {error}"
                                     )));
                                 }
@@ -1341,7 +1469,7 @@ impl App {
                         Err(err) => {
                             let detail = err.to_string();
                             self.miui_error = Some(detail.clone());
-                            self.status = Some(StatusBanner::failure(format!(
+                            self.set_status(StatusBanner::failure(format!(
                                 "Failed to refresh MIUI app inventory: {detail}"
                             )));
                         }
@@ -1354,7 +1482,7 @@ impl App {
                         let detail = err.to_string();
                         self.miui_optimization = Some(Metric::Unavailable(detail.clone()));
                         self.miui_error = Some(detail.clone());
-                        self.status = Some(StatusBanner::failure(format!(
+                        self.set_status(StatusBanner::failure(format!(
                             "Failed to refresh MIUI information: {detail}"
                         )));
                     }
@@ -1374,26 +1502,26 @@ impl App {
                     };
                     match change.write_error {
                         Some(error) => {
-                            self.status = Some(StatusBanner::failure(format!(
+                            self.set_status(StatusBanner::failure(format!(
                                 "Failed to change MIUI Optimization: {error}. {state_text}"
                             )));
                         }
                         None => match &state {
                             Metric::Available(value) if *value == change.requested => {
-                                self.status = Some(StatusBanner::success(format!(
+                                self.set_status(StatusBanner::success(format!(
                                     "MIUI Optimization {}.",
                                     value.label()
                                 )));
                             }
                             Metric::Available(value) => {
-                                self.status = Some(StatusBanner::failure(format!(
+                                self.set_status(StatusBanner::failure(format!(
                                     "MIUI Optimization change was not applied: requested {} but device reports {}.",
                                     change.requested.label(),
                                     value.label()
                                 )));
                             }
                             Metric::Unavailable(error) => {
-                                self.status = Some(StatusBanner::failure(format!(
+                                self.set_status(StatusBanner::failure(format!(
                                     "MIUI Optimization write succeeded, but the device state could not be read: {error}"
                                 )));
                             }
@@ -1406,7 +1534,7 @@ impl App {
                     } else {
                         let detail = err.to_string();
                         self.miui_optimization = Some(Metric::Unavailable(detail.clone()));
-                        self.status = Some(StatusBanner::failure(format!(
+                        self.set_status(StatusBanner::failure(format!(
                             "Failed to change MIUI Optimization: {detail}"
                         )));
                     }
@@ -1420,7 +1548,7 @@ impl App {
         if matches!(err, AdbError::Disconnected { .. }) {
             self.handle_device_disconnect(err);
         } else {
-            self.status = Some(StatusBanner::failure(format!("{context}: {err}")));
+            self.set_status(StatusBanner::failure(format!("{context}: {err}")));
         }
     }
 
@@ -1440,7 +1568,7 @@ impl App {
             }
             Err(err) => {
                 self.picker_error = Some(err.to_string());
-                self.status = Some(StatusBanner::failure(format!(
+                self.set_status(StatusBanner::failure(format!(
                     "Failed to query devices: {err}"
                 )));
             }
@@ -1458,16 +1586,18 @@ impl App {
                 });
                 self.rom_info = loaded.rom_info;
                 self.rom_error = loaded.rom_error.clone();
-                self.screen = Screen::Main;
-                self.main_selection = 0;
+                self.screen = Screen::Apps;
                 self.picker_error = None;
                 if let Some(error) = self.rom_error.clone() {
-                    self.status = Some(StatusBanner::failure(format!(
+                    self.set_status(StatusBanner::failure(format!(
                         "MIUI information unavailable: {error}"
                     )));
                 } else {
                     self.status = None;
                 }
+                self.apps_inventory = None;
+                self.apps_error = None;
+                self.refresh_apps();
             }
             Err(err) => {
                 if matches!(err, AdbError::Disconnected { .. }) {
@@ -1477,7 +1607,7 @@ impl App {
                     self.screen = Screen::Picker;
                     let detail = err.to_string();
                     self.picker_error = Some(detail.clone());
-                    self.status = Some(StatusBanner::failure(format!(
+                    self.set_status(StatusBanner::failure(format!(
                         "Failed to connect to {serial}: {detail}"
                     )));
                 }
@@ -1521,7 +1651,7 @@ impl App {
                         kind.label()
                     ),
                 };
-                self.status = Some(StatusBanner::failure(message));
+                self.set_status(StatusBanner::failure(message));
             }
             Ok(metric) => {
                 let available_value = metric.available().cloned();
@@ -1537,19 +1667,19 @@ impl App {
                                 metric_error.as_deref().unwrap_or("unavailable")
                             )
                         });
-                    self.status = Some(StatusBanner::failure(format!(
+                    self.set_status(StatusBanner::failure(format!(
                         "Failed to change {}: {write_error}.{state_text}",
                         kind.label()
                     )));
                 } else if let Some(value) = available_value {
                     if tweak_value_matches_target(target, &value) {
-                        self.status = Some(StatusBanner::success(format!(
+                        self.set_status(StatusBanner::success(format!(
                             "{} set to {}.",
                             kind.label(),
                             value.display()
                         )));
                     } else {
-                        self.status = Some(StatusBanner::failure(format!(
+                        self.set_status(StatusBanner::failure(format!(
                             "{} change was not applied: requested {} but device reports {}.",
                             kind.label(),
                             target.display(),
@@ -1557,7 +1687,7 @@ impl App {
                         )));
                     }
                 } else {
-                    self.status = Some(StatusBanner::failure(format!(
+                    self.set_status(StatusBanner::failure(format!(
                         "{} write succeeded, but the value could not be read: {}",
                         kind.label(),
                         metric_error.unwrap_or_else(|| "unavailable".to_string())
@@ -1589,9 +1719,9 @@ impl App {
                 "Reset tweaks completed with failures: {details}. Returning to the device picker."
             ));
         } else if report.all_succeeded() {
-            self.status = Some(StatusBanner::success("Tweaks reset to defaults."));
+            self.set_status(StatusBanner::success("Tweaks reset to defaults."));
         } else {
-            self.status = Some(StatusBanner::failure(format!(
+            self.set_status(StatusBanner::failure(format!(
                 "Reset tweaks completed with failures: {details}"
             )));
         }
@@ -1673,7 +1803,7 @@ impl App {
                     "{base}. Apply stopped: {error}. Returning to the device picker."
                 ));
             } else {
-                self.status = Some(StatusBanner::failure(format!(
+                self.set_status(StatusBanner::failure(format!(
                     "{base}. Apply stopped: {error}"
                 )));
             }
@@ -1685,16 +1815,16 @@ impl App {
                     "{base}. Refreshing the app list failed: {error}. Returning to the device picker."
                 ));
             } else {
-                self.status = Some(StatusBanner::failure(format!(
+                self.set_status(StatusBanner::failure(format!(
                     "{base}. Refreshing the app list failed: {error}"
                 )));
             }
             return;
         }
         if failures == 0 {
-            self.status = Some(StatusBanner::success(base));
+            self.set_status(StatusBanner::success(base));
         } else {
-            self.status = Some(StatusBanner::failure(base));
+            self.set_status(StatusBanner::failure(base));
         }
     }
 
@@ -1768,13 +1898,12 @@ impl App {
     }
 
     fn confirm_scroll_max(&self) -> usize {
-        match self.confirm.as_ref() {
-            Some(dialog) if !dialog.packages.is_empty() => dialog.packages.len().saturating_sub(1),
-            Some(dialog) => {
-                (dialog.target.chars().count() + dialog.consequence.chars().count()).min(256)
-            }
-            None => 0,
-        }
+        self.confirm
+            .as_ref()
+            .map(|dialog| {
+                crate::ui::confirm_scroll_max(dialog, self.viewport_width, self.viewport_height)
+            })
+            .unwrap_or(0)
     }
 
     fn handle_confirm_key(&mut self, key: Key) {
@@ -1820,22 +1949,50 @@ impl App {
         }
     }
 
-    fn handle_status_detail_key(&mut self, key: Key) {
+    fn handle_help_key(&mut self, key: Key) {
+        let max = self.help_scroll_max();
+        let page = self.overlay_content_height();
         match key {
             Key::Up | Key::Char('k') => {
-                self.status_scroll = self.status_scroll.saturating_sub(1);
+                self.help_scroll = self.help_scroll.saturating_sub(1);
             }
             Key::Down | Key::Char('j') => {
-                let max = self
-                    .status
-                    .as_ref()
-                    .map(|banner| banner.message.chars().count())
-                    .unwrap_or(0);
-                self.status_scroll = (self.status_scroll + 1).min(max);
+                self.help_scroll = (self.help_scroll + 1).min(max);
+            }
+            Key::PageUp => {
+                self.help_scroll = self.help_scroll.saturating_sub(page);
+            }
+            Key::PageDown => {
+                self.help_scroll = (self.help_scroll + page).min(max);
+            }
+            Key::Esc | Key::Enter | Key::Char('?') => {
+                self.help_open = false;
+                self.help_scroll = 0;
+            }
+            Key::Char('q') => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn handle_history_key(&mut self, key: Key) {
+        let max = self.history_scroll_max();
+        let page = self.overlay_content_height();
+        match key {
+            Key::Up | Key::Char('k') => {
+                self.history_scroll = self.history_scroll.saturating_sub(1);
+            }
+            Key::Down | Key::Char('j') => {
+                self.history_scroll = (self.history_scroll + 1).min(max);
+            }
+            Key::PageUp => {
+                self.history_scroll = self.history_scroll.saturating_sub(page);
+            }
+            Key::PageDown => {
+                self.history_scroll = (self.history_scroll + page).min(max);
             }
             Key::Esc | Key::Enter | Key::Char('s') => {
-                self.status_detail = false;
-                self.status_scroll = 0;
+                self.history_open = false;
+                self.history_scroll = 0;
             }
             Key::Char('q') => self.should_quit = true,
             _ => {}
@@ -1887,70 +2044,70 @@ impl App {
         }
     }
 
-    fn handle_main_key(&mut self, key: Key) {
-        let len = self.main_sections().len();
-        match key {
-            Key::Up | Key::Char('k') => {
-                if self.main_selection > 0 {
-                    self.main_selection -= 1;
-                }
-            }
-            Key::Down | Key::Char('j') => {
-                if self.main_selection + 1 < len {
-                    self.main_selection += 1;
-                }
-            }
-            Key::Enter => match self.main_selected_section() {
-                Some(MainSection::Apps) => self.open_apps(),
-                Some(MainSection::Optimize) => self.open_optimize(),
-                Some(MainSection::Miui) => self.open_miui(),
-                None => {}
-            },
-            Key::Char('d') => self.change_device(),
-            _ => {}
-        }
-    }
-
-    fn open_apps(&mut self) {
-        if self.selected.is_none() {
+    fn cycle_tab(&mut self, key: Key) {
+        let tabs = self.available_tabs();
+        if tabs.is_empty() {
             return;
         }
-        self.screen = Screen::Apps;
-        self.apps_editing_search = false;
-        self.refresh_apps();
-    }
-
-    fn open_optimize(&mut self) {
-        if self.selected.is_none() {
-            return;
-        }
-        self.screen = Screen::Optimize;
-        self.clamp_optimize_selection();
-        self.refresh_optimize();
-    }
-
-    fn open_miui(&mut self) {
-        let Some(_) = self.selected.as_ref() else {
-            return;
+        let current = self
+            .active_tab()
+            .and_then(|active| tabs.iter().position(|tab| *tab == active))
+            .unwrap_or(0);
+        let next = match key {
+            Key::Tab => (current + 1) % tabs.len(),
+            Key::BackTab => (current + tabs.len() - 1) % tabs.len(),
+            _ => return,
         };
-        let Some(rom) = self.rom_info.as_ref() else {
-            return;
-        };
-        if !rom.is_xiaomi() {
-            return;
-        }
-        let actions_enabled = rom.actions_enabled();
-        self.screen = Screen::Miui;
         self.miui_preview = None;
         self.miui_preview_selection = 0;
-        let max = PresetCategory::ALL.len();
-        if self.miui_selection > max {
-            self.miui_selection = max;
+        self.open_tab(tabs[next]);
+    }
+
+    fn open_tab(&mut self, tab: Tab) {
+        if self.selected.is_none() {
+            return;
         }
-        if actions_enabled {
-            self.refresh_miui();
-        } else {
-            self.miui_error = None;
+        match tab {
+            Tab::Apps => {
+                self.screen = Screen::Apps;
+                self.apps_editing_search = false;
+                if self.apps_inventory.is_none() && self.apps_error.is_none() {
+                    self.refresh_apps();
+                }
+            }
+            Tab::Optimize => {
+                self.screen = Screen::Optimize;
+                self.clamp_optimize_selection();
+                if self.optimize_stats.is_none()
+                    && self.optimize_tweaks.is_none()
+                    && self.optimize_error.is_none()
+                {
+                    self.refresh_optimize();
+                }
+            }
+            Tab::Miui => {
+                let Some(rom) = self.rom_info.as_ref() else {
+                    return;
+                };
+                if !rom.is_xiaomi() {
+                    return;
+                }
+                let actions_enabled = rom.actions_enabled();
+                self.screen = Screen::Miui;
+                self.miui_preview = None;
+                self.miui_preview_selection = 0;
+                let max = PresetCategory::ALL.len();
+                if self.miui_selection > max {
+                    self.miui_selection = max;
+                }
+                if actions_enabled {
+                    if self.miui_optimization.is_none() && self.miui_error.is_none() {
+                        self.refresh_miui();
+                    }
+                } else {
+                    self.miui_error = None;
+                }
+            }
         }
     }
 
@@ -1978,10 +2135,6 @@ impl App {
             Key::Char('u') => self.request_app_action(false),
             Key::Char('r') => self.request_app_action(true),
             Key::Char('R') => self.refresh_apps(),
-            Key::Esc => {
-                self.apps_editing_search = false;
-                self.screen = Screen::Main;
-            }
             Key::Char('d') => self.change_device(),
             _ => {}
         }
@@ -2038,7 +2191,7 @@ impl App {
             }
             Key::Enter => self.request_tweak_change(),
             Key::Char('R') => self.refresh_optimize(),
-            Key::Esc => self.screen = Screen::Main,
+            Key::Esc => self.open_tab(Tab::Apps),
             Key::Char('d') => self.change_device(),
             _ => {}
         }
@@ -2115,7 +2268,7 @@ impl App {
                     self.refresh_miui();
                 }
             }
-            Key::Esc => self.screen = Screen::Main,
+            Key::Esc => self.open_tab(Tab::Apps),
             Key::Char('d') => self.change_device(),
             _ => {}
         }
@@ -2180,7 +2333,7 @@ impl App {
 
     fn execute_confirmed(&mut self, action: ConfirmAction) {
         let Some(selected) = self.selected.clone() else {
-            self.status = Some(StatusBanner::failure("No device is selected."));
+            self.set_status(StatusBanner::failure("No device is selected."));
             return;
         };
         let serial = selected.serial;
@@ -2188,7 +2341,7 @@ impl App {
         match action {
             ConfirmAction::UninstallUserApp { package } => {
                 let Some(inventory) = self.apps_inventory.clone() else {
-                    self.status = Some(StatusBanner::failure("App inventory is not loaded."));
+                    self.set_status(StatusBanner::failure("App inventory is not loaded."));
                     return;
                 };
                 let target = format!("{package} on {serial}");
@@ -2214,7 +2367,7 @@ impl App {
             }
             ConfirmAction::DebloatSystemApp { package } => {
                 let Some(inventory) = self.apps_inventory.clone() else {
-                    self.status = Some(StatusBanner::failure("App inventory is not loaded."));
+                    self.set_status(StatusBanner::failure("App inventory is not loaded."));
                     return;
                 };
                 let target = format!("{package} on {serial}");
@@ -2242,7 +2395,7 @@ impl App {
             }
             ConfirmAction::RestoreSystemApp { package } => {
                 let Some(inventory) = self.apps_inventory.clone() else {
-                    self.status = Some(StatusBanner::failure("App inventory is not loaded."));
+                    self.set_status(StatusBanner::failure("App inventory is not loaded."));
                     return;
                 };
                 let target = format!("{package} on {serial}");
@@ -2379,7 +2532,7 @@ impl App {
                     busy_target,
                     move |runner, tx| {
                         let mut on_progress = |progress: &PresetProgress| {
-                            let _ = tx.send(WorkerMessage::Progress(progress.message.clone()));
+                            let _ = tx.send(WorkerMessage::Progress(progress.clone()));
                         };
                         let report = miui::apply_preset(
                             runner.as_ref(),
@@ -2582,40 +2735,43 @@ mod tests {
         app.handle_key(Key::Enter);
         assert_eq!(app.screen(), Screen::Picker);
         wait_idle(&mut app);
-        assert_eq!(app.screen(), Screen::Main);
+        assert_eq!(app.screen(), Screen::Apps);
         assert_eq!(app.selected_serial(), Some("SER1"));
-        assert_eq!(app.main_sections().len(), 3);
-        assert!(app.main_sections().contains(&MainSection::Miui));
+        assert_eq!(app.available_tabs().len(), 3);
+        assert!(app.available_tabs().contains(&Tab::Miui));
     }
 
     #[test]
     fn non_xiaomi_has_no_miui_section() {
         let mut app = app_with(TestRunner::non_xiaomi());
         select_first(&mut app);
-        assert_eq!(app.screen(), Screen::Main);
-        assert_eq!(
-            app.main_sections(),
-            vec![MainSection::Apps, MainSection::Optimize]
-        );
+        assert_eq!(app.screen(), Screen::Apps);
+        assert_eq!(app.available_tabs(), vec![Tab::Apps, Tab::Optimize]);
         assert!(app.rom_info().is_some_and(|rom| !rom.is_xiaomi()));
-        // Moving down clamps at the last available section; MIUI cannot open.
-        for _ in 0..10 {
-            app.handle_key(Key::Down);
-        }
-        assert_eq!(app.main_selection(), 1);
-        assert_eq!(app.main_selected_section(), Some(MainSection::Optimize));
+        // Tab cycles only the available tabs; MIUI cannot open.
+        app.handle_key(Key::Tab);
+        wait_idle(&mut app);
+        assert_eq!(app.screen(), Screen::Optimize);
+        app.handle_key(Key::Tab);
+        wait_idle(&mut app);
+        assert_eq!(app.screen(), Screen::Apps);
+        app.handle_key(Key::BackTab);
+        wait_idle(&mut app);
+        assert_eq!(app.screen(), Screen::Optimize);
         assert!(!app.key_hints_text().contains("MIUI"));
     }
 
     #[test]
-    fn esc_from_section_keeps_selected_device() {
+    fn tab_switch_keeps_selected_device() {
         let mut app = app_with(TestRunner::miui());
         select_first(&mut app);
-        app.handle_key(Key::Enter); // Apps
+        assert_eq!(app.screen(), Screen::Apps);
+        app.handle_key(Key::Tab);
+        wait_idle(&mut app);
+        assert_eq!(app.screen(), Screen::Optimize);
+        app.handle_key(Key::BackTab);
         wait_idle(&mut app);
         assert_eq!(app.screen(), Screen::Apps);
-        app.handle_key(Key::Esc);
-        assert_eq!(app.screen(), Screen::Main);
         assert_eq!(app.selected_serial(), Some("SER1"));
     }
 
@@ -2623,8 +2779,6 @@ mod tests {
     fn apps_search_edit_mode_type_cycle_and_clamping() {
         let mut app = app_with(TestRunner::miui());
         select_first(&mut app);
-        app.handle_key(Key::Enter); // Apps
-        wait_idle(&mut app);
         assert_eq!(app.screen(), Screen::Apps);
         assert_eq!(app.apps_matches().len(), 5);
         assert_eq!(app.apps_type_filter(), TypeFilter::All);
@@ -2731,8 +2885,6 @@ mod tests {
         let mut app = App::new(runner_dyn);
         wait_idle(&mut app);
         select_first(&mut app);
-        app.handle_key(Key::Enter); // Apps
-        wait_idle(&mut app);
         // Select the user app (first entry in filtered list).
         assert_eq!(app.selected_app().unwrap().package, "com.example.app");
         app.handle_key(Key::Char('u'));
@@ -2774,8 +2926,7 @@ mod tests {
     fn optimize_tweak_cycle_and_reset_confirmation() {
         let mut app = app_with(TestRunner::miui());
         select_first(&mut app);
-        app.handle_key(Key::Down); // Optimize
-        app.handle_key(Key::Enter);
+        app.handle_key(Key::Tab);
         wait_idle(&mut app);
         assert_eq!(app.screen(), Screen::Optimize);
         assert!(app.optimize_stats().is_some());
@@ -2826,14 +2977,11 @@ mod tests {
     fn changing_device_clears_all_device_scoped_state() {
         let mut app = app_with(TestRunner::miui());
         select_first(&mut app);
-        app.handle_key(Key::Enter); // Apps
-        wait_idle(&mut app);
         app.handle_key(Key::Char('/'));
         app.handle_key(Key::Char('c'));
         app.handle_key(Key::Enter);
         assert!(app.apps_inventory().is_some());
-        app.handle_key(Key::Esc);
-        assert_eq!(app.screen(), Screen::Main);
+        assert_eq!(app.screen(), Screen::Apps);
         app.handle_key(Key::Char('d'));
         assert_eq!(app.screen(), Screen::Picker);
         assert!(app.selected_device().is_none());
@@ -2848,8 +2996,7 @@ mod tests {
     fn busy_blocks_second_actions_and_quit_until_finished() {
         let mut app = app_with(TestRunner::miui());
         select_first(&mut app);
-        app.handle_key(Key::Down); // Optimize
-        app.handle_key(Key::Enter);
+        app.handle_key(Key::Tab);
         wait_idle(&mut app);
         app.handle_key(Key::Char('c')); // trim confirmation
         app.handle_key(Key::Tab);
@@ -2923,6 +3070,23 @@ mod tests {
     }
 
     #[test]
+    fn history_is_bounded_to_200_entries_newest_last() {
+        let mut app = app_with(TestRunner::miui());
+        assert!(app.history().is_empty());
+        for index in 0..(HISTORY_LIMIT + 5) {
+            app.set_status(StatusBanner::info(format!("entry {index}")));
+        }
+        assert_eq!(app.history().len(), HISTORY_LIMIT);
+        assert_eq!(app.history()[0].message, "entry 5");
+        let newest = format!("entry {}", HISTORY_LIMIT + 4);
+        assert_eq!(app.history()[HISTORY_LIMIT - 1].message, newest);
+        assert_eq!(
+            app.status().map(|banner| banner.message.as_str()),
+            Some(newest.as_str())
+        );
+    }
+
+    #[test]
     fn hyperos_miui_panel_is_read_only_and_sends_no_commands_on_actions() {
         let runner = TestRunner::new(
             "[ro.mi.os.version.name]: [1.0.3.0.UNLMIXM]\n[ro.miui.ui.version.name]: [V14.0]\n[ro.miui.region]: [global]\n",
@@ -2936,9 +3100,10 @@ mod tests {
         assert_eq!(app.rom_info().unwrap().kind, miui::RomKind::HyperOs);
         assert!(app.miui_read_only());
         assert!(app.miui_notice().is_some());
-        app.handle_key(Key::Down); // Optimize
-        app.handle_key(Key::Down); // MIUI section (Apps, Optimize, MIUI)
-        app.handle_key(Key::Enter);
+        app.handle_key(Key::Tab);
+        wait_idle(&mut app);
+        app.handle_key(Key::Tab);
+        wait_idle(&mut app);
         assert_eq!(app.screen(), Screen::Miui);
         assert!(!app.is_busy());
         let calls_before = runner.calls().len();

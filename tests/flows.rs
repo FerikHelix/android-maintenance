@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use android_maintenance::adb::{AdbError, AdbRunner, CommandOutput};
 use android_maintenance::app::{
-    App, ConfirmAction, ConfirmButton, Key, MainSection, Screen, StatusKind, TweakTarget,
+    App, ConfirmAction, ConfirmButton, Key, Screen, StatusKind, Tab, TweakTarget,
 };
 use android_maintenance::apps::{AppKind, FilterResult, TypeFilter};
 use android_maintenance::device::{EMPTY_DEVICES_TEXT, UNAUTHORIZED_GUIDANCE};
@@ -249,24 +249,31 @@ fn select_device_at(app: &mut App, index: usize) {
     }
     app.handle_key(Key::Enter);
     wait_idle(app);
-    assert_eq!(app.screen(), Screen::Main);
+    assert_eq!(app.screen(), Screen::Apps);
 }
 
-fn open_main_section(app: &mut App, section: MainSection) {
-    assert_eq!(app.screen(), Screen::Main);
-    let sections = app.main_sections();
-    let index = sections
-        .iter()
-        .position(|candidate| *candidate == section)
-        .unwrap_or_else(|| panic!("section {section:?} is not available"));
-    for _ in 0..10 {
-        app.handle_key(Key::Up);
+fn open_tab(app: &mut App, tab: Tab) {
+    let tabs = app.available_tabs();
+    assert!(tabs.contains(&tab), "tab {tab:?} is not available");
+    if app.screen() == Screen::MiuiPreview && tab == Tab::Miui {
+        app.handle_key(Key::Esc);
+        return;
     }
-    for _ in 0..index {
-        app.handle_key(Key::Down);
+    if let Some(current) = app.active_tab() {
+        let current_index = tabs.iter().position(|t| *t == current).unwrap();
+        let target_index = tabs.iter().position(|t| *t == tab).unwrap();
+        let forward = (target_index + tabs.len() - current_index) % tabs.len();
+        let backward = (current_index + tabs.len() - target_index) % tabs.len();
+        for _ in 0..forward.min(backward) {
+            if forward <= backward {
+                app.handle_key(Key::Tab);
+            } else {
+                app.handle_key(Key::BackTab);
+            }
+            wait_idle(app);
+        }
     }
-    app.handle_key(Key::Enter);
-    wait_idle(app);
+    assert_eq!(app.screen(), tab.screen(), "could not open tab {tab:?}");
 }
 
 fn search_in_apps(app: &mut App, query: &str) {
@@ -406,7 +413,7 @@ fn flows_picker_selection_states_pinning_and_failed_query() {
     let calls_before_select = fake.recorded_calls().len();
     app.handle_key(Key::Enter);
     wait_idle(&mut app);
-    assert_eq!(app.screen(), Screen::Main);
+    assert_eq!(app.screen(), Screen::Apps);
     assert_eq!(app.selected_serial(), Some(SERIAL));
     let after_select = &fake.recorded_calls()[calls_before_select..];
     assert!(
@@ -438,7 +445,7 @@ fn flows_apps_inventory_filters_search_refresh_failure_and_empty_state() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     assert_eq!(app.screen(), Screen::Apps);
     assert_eq!(app.apps_error(), None);
     assert_eq!(app.apps_matches().len(), 10);
@@ -541,7 +548,7 @@ fn flows_apps_empty_inventory_is_distinct_from_no_matches() {
     }
     let (_fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     assert_eq!(app.apps_filter_result(), &FilterResult::EmptyInventory);
     assert_eq!(app.apps_matches().len(), 0);
 }
@@ -551,7 +558,7 @@ fn flows_user_uninstall_cancel_confirm_and_failure() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     assert_eq!(app.selected_app().unwrap().package, "com.android.chrome");
     assert_eq!(app.selected_app().unwrap().kind, AppKind::User);
 
@@ -619,7 +626,7 @@ fn flows_system_debloat_uses_debloat_dialog_never_standard_uninstall_and_handles
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     search_in_apps(&mut app, "com.miui.analytics");
     assert_eq!(app.selected_app().unwrap().kind, AppKind::System);
 
@@ -679,7 +686,7 @@ fn flows_restore_cancel_confirm_and_failure() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     search_in_apps(&mut app, "com.miui.fm");
     assert_eq!(app.selected_app().unwrap().kind, AppKind::Restorable);
 
@@ -743,7 +750,7 @@ fn flows_optimize_stats_refresh_unavailable_values_and_load_error() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
     assert_eq!(app.screen(), Screen::Optimize);
     let stats = app.optimize_stats().expect("stats loaded");
     assert!(stats.storage.is_available());
@@ -832,7 +839,7 @@ fn flows_optimize_tweak_timeout_marks_tweak_unavailable_and_keeps_stats() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
     assert_eq!(
         app.optimize_selected_tweak(),
         Some(TweakKind::WindowAnimationScale)
@@ -872,7 +879,7 @@ fn flows_trim_caches_cancel_confirm_reread_and_failure() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
     let initial_available = app
         .optimize_stats()
         .unwrap()
@@ -952,7 +959,7 @@ fn flows_stop_background_apps_cancel_confirm_and_failure() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
 
     app.handle_key(Key::Char('b'));
     let dialog = app.confirmation().expect("stop dialog").clone();
@@ -992,7 +999,7 @@ fn flows_tweak_edit_cancel_confirm_cycle_toggle_and_reread() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
 
     // Window animation starts at 1x; next value is off (0x).
     assert_eq!(
@@ -1136,7 +1143,7 @@ fn flows_reset_tweaks_cancel_success_and_partial_failure_reporting() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
 
     app.handle_key(Key::Char('x'));
     let dialog = app.confirmation().expect("reset dialog").clone();
@@ -1247,17 +1254,17 @@ fn flows_miui_detection_panel_reads_optimization_and_preview_states() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    assert_eq!(app.screen(), Screen::Main);
+    assert_eq!(app.screen(), Screen::Apps);
     let rom = app.rom_info().expect("ROM detected");
     assert_eq!(rom.kind, RomKind::Miui);
     assert_eq!(rom.version, "V14.0.2.0.TMMMIXM");
     assert_eq!(rom.region, "global");
-    assert!(app.main_sections().contains(&MainSection::Miui));
+    assert!(app.available_tabs().contains(&Tab::Miui));
     assert!(app.miui_actions_enabled());
     assert!(!app.miui_read_only());
     assert!(app.miui_notice().is_none());
 
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
     assert_eq!(app.screen(), Screen::Miui);
     assert_eq!(
         app.miui_optimization(),
@@ -1322,7 +1329,7 @@ fn flows_miui_optimization_cancel_confirm_permission_failure_and_reread() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
 
     app.handle_key(Key::Enter);
     let dialog = app.confirmation().expect("MIUI toggle dialog").clone();
@@ -1458,7 +1465,7 @@ fn flows_miui_optimization_unavailable_disables_toggle_and_refresh_recovers() {
     model.lock().unwrap().optimization = "unexpected".to_string();
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
     let optimization = app.miui_optimization().expect("optimization read");
     assert!(matches!(optimization, Metric::Unavailable(_)));
     assert!(
@@ -1519,7 +1526,7 @@ fn flows_miui_optimization_write_timeout_and_ignored_write_report_failure() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
     assert_eq!(
         app.miui_optimization(),
         Some(&Metric::Available(OptimizationValue::Enabled))
@@ -1575,7 +1582,7 @@ fn flows_miui_refresh_inventory_failure_preserves_optimization_and_surfaces_erro
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
     {
         let mut device = model.lock().unwrap();
         device.optimization = "0".to_string();
@@ -1615,7 +1622,7 @@ fn flows_miui_preset_apply_cancel_progress_partial_failure_and_restorable() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
     app.handle_key(Key::Down); // Ads
     app.handle_key(Key::Down); // GetApps
     assert_eq!(
@@ -1748,8 +1755,8 @@ fn flows_miui_preset_apply_cancel_progress_partial_failure_and_restorable() {
     app.handle_key(Key::Esc);
     assert_eq!(app.screen(), Screen::Miui);
     app.handle_key(Key::Esc);
-    assert_eq!(app.screen(), Screen::Main);
-    open_main_section(&mut app, MainSection::Apps);
+    assert_eq!(app.screen(), Screen::Apps);
+    open_tab(&mut app, Tab::Apps);
     set_type_filter(&mut app, TypeFilter::Restorable);
     assert!(
         app.apps_matches()
@@ -1779,7 +1786,7 @@ fn flows_miui_preview_nothing_to_debloat_disables_apply() {
     }
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
     // Ads & telemetry: all curated packages are restorable or absent.
     app.handle_key(Key::Down);
     app.handle_key(Key::Enter);
@@ -1819,10 +1826,10 @@ fn flows_hyperos_panel_is_read_only_and_all_miui_actions_are_disabled() {
     let notice = app.miui_notice().expect("HyperOS notice");
     assert!(notice.contains("unavailable"));
     assert!(notice.contains("read-only"));
-    assert!(app.main_sections().contains(&MainSection::Miui));
+    assert!(app.available_tabs().contains(&Tab::Miui));
 
     let calls_before = fake.recorded_calls().len();
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
     assert_eq!(app.screen(), Screen::Miui);
     assert_eq!(fake.recorded_calls().len(), calls_before);
     assert!(!app.is_busy());
@@ -1855,18 +1862,14 @@ fn flows_non_xiaomi_has_no_miui_entry_and_screen_is_unreachable() {
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
     assert_eq!(app.rom_info().unwrap().kind, RomKind::NonXiaomi);
-    assert_eq!(
-        app.main_sections(),
-        vec![MainSection::Apps, MainSection::Optimize]
-    );
-    for _ in 0..10 {
-        app.handle_key(Key::Down);
-    }
-    assert_eq!(app.main_selection(), 1);
+    assert_eq!(app.available_tabs(), vec![Tab::Apps, Tab::Optimize]);
     assert!(!app.key_hints_text().contains("MIUI"));
-    app.handle_key(Key::Enter);
+    app.handle_key(Key::Tab);
     wait_idle(&mut app);
     assert_eq!(app.screen(), Screen::Optimize);
+    app.handle_key(Key::Tab);
+    wait_idle(&mut app);
+    assert_eq!(app.screen(), Screen::Apps);
     assert_pinned_to(&fake, SERIAL);
 }
 
@@ -1880,7 +1883,7 @@ fn flows_miui_detection_failure_shows_unavailable_and_keeps_session_usable() {
     ));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    assert_eq!(app.screen(), Screen::Main);
+    assert_eq!(app.screen(), Screen::Apps);
     assert!(app.selected_device().is_some());
     assert!(app.rom_info().is_none());
     assert!(
@@ -1890,13 +1893,10 @@ fn flows_miui_detection_failure_shows_unavailable_and_keeps_session_usable() {
     assert_eq!(status_kind(&app), StatusKind::Failure);
     assert!(status_message(&app).contains("MIUI information unavailable"));
     assert!(status_message(&app).contains("permission denied"));
-    assert_eq!(
-        app.main_sections(),
-        vec![MainSection::Apps, MainSection::Optimize]
-    );
+    assert_eq!(app.available_tabs(), vec![Tab::Apps, Tab::Optimize]);
 
     // Rest of session remains usable.
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     assert_eq!(app.screen(), Screen::Apps);
     assert_eq!(app.apps_matches().len(), 10);
     assert_pinned_to(&fake, SERIAL);
@@ -1912,25 +1912,25 @@ fn flows_device_switch_clears_all_device_scoped_state_and_pins_new_serial() {
     select_device_at(&mut app, 0);
     assert_eq!(app.selected_serial(), Some(SERIAL));
 
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     search_in_apps(&mut app, "com");
     set_type_filter(&mut app, TypeFilter::System);
     assert!(!app.apps_inventory().is_some_and(|inv| inv.is_empty()));
     app.handle_key(Key::Esc);
-    assert_eq!(app.screen(), Screen::Main);
+    assert_eq!(app.screen(), Screen::Apps);
 
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
     assert!(app.optimize_stats().is_some());
     assert!(app.optimize_tweaks().is_some());
     app.handle_key(Key::Esc);
-    assert_eq!(app.screen(), Screen::Main);
+    assert_eq!(app.screen(), Screen::Apps);
 
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
     assert_eq!(app.screen(), Screen::Miui);
     assert!(app.miui_preview().is_none());
     assert!(app.miui_optimization().is_some());
     app.handle_key(Key::Esc);
-    assert_eq!(app.screen(), Screen::Main);
+    assert_eq!(app.screen(), Screen::Apps);
 
     // Change device: all old device-scoped state is cleared.
     app.handle_key(Key::Char('d'));
@@ -1955,7 +1955,7 @@ fn flows_device_switch_clears_all_device_scoped_state_and_pins_new_serial() {
     let calls_before_select = fake.recorded_calls().len();
     select_device_at(&mut app, 1);
     assert_eq!(app.selected_serial(), Some(SECOND_SERIAL));
-    assert_eq!(app.apps_inventory(), None);
+    assert!(app.apps_inventory().is_some());
     assert_eq!(app.optimize_stats(), None);
     assert_eq!(app.optimize_tweaks(), None);
     assert_eq!(app.miui_optimization(), None);
@@ -1969,7 +1969,7 @@ fn flows_device_switch_clears_all_device_scoped_state_and_pins_new_serial() {
         assert_eq!(call.get(1).map(String::as_str), Some(SECOND_SERIAL));
     }
 
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     assert_eq!(app.apps_matches().len(), 10);
     let after_switch_calls = &fake.recorded_calls()[calls_before_select..];
     for call in after_switch_calls {
@@ -1989,7 +1989,7 @@ fn flows_busy_blocks_second_actions_and_quit_until_action_finishes() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
 
     let gate = fake.block_next();
     app.handle_key(Key::Char('c'));
@@ -2043,7 +2043,7 @@ fn flows_disconnect_during_action_routes_to_refreshed_picker_without_targeting_o
     );
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     assert_eq!(app.selected_app().unwrap().package, "com.android.chrome");
 
     // Device disappears mid-uninstall and device query now reports only SER2.
@@ -2104,7 +2104,7 @@ fn flows_app_mutations_report_success_with_refresh_failure_warning() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
 
     model.lock().unwrap().add_rule(failure_rule(
         "pm list packages --user 0 -3",
@@ -2188,7 +2188,7 @@ fn flows_app_mutation_success_refresh_disconnect_routes_picker_with_success_warn
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     model.lock().unwrap().devices =
         format!("List of devices attached\n{SECOND_SERIAL} device model:Second\n");
     model.lock().unwrap().add_rule(failure_rule(
@@ -2219,7 +2219,7 @@ fn flows_trim_caches_success_stats_refresh_failure_reports_both() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
     model.lock().unwrap().add_rule(Rule {
         needle: "df -k /data".to_string(),
         response: Injected::Error(AdbError::Timeout {
@@ -2257,7 +2257,7 @@ fn flows_trim_caches_success_stats_refresh_disconnect_routes_picker_with_success
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
     model.lock().unwrap().add_rule(failure_rule(
         "df -k /data",
         1,
@@ -2280,7 +2280,7 @@ fn flows_tweak_change_success_reread_failure_and_mismatch() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
 
     model.lock().unwrap().add_rule(Rule {
         needle: "settings get global window_animation_scale".to_string(),
@@ -2338,7 +2338,7 @@ fn flows_tweak_change_write_failure_reread_error_reports_both_and_unavailable() 
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (_fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
     model.lock().unwrap().add_rule(failure_rule(
         "settings put global window_animation_scale",
         1,
@@ -2370,7 +2370,7 @@ fn flows_tweak_change_hard_write_disconnect_does_not_claim_write_succeeded() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (_fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
     model.lock().unwrap().add_rule(failure_rule(
         "settings put global window_animation_scale",
         1,
@@ -2395,7 +2395,7 @@ fn flows_reset_tweaks_reread_failure_keeps_write_failures_and_mismatch_is_failur
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Optimize);
+    open_tab(&mut app, Tab::Optimize);
 
     model.lock().unwrap().add_rule(failure_rule(
         "settings put global always_finish_activities",
@@ -2431,7 +2431,7 @@ fn flows_reset_tweaks_reread_failure_keeps_write_failures_and_mismatch_is_failur
     let model2 = Arc::new(Mutex::new(DeviceModel::miui()));
     let (_fake2, mut app2) = make_app(&model2);
     select_device_at(&mut app2, 0);
-    open_main_section(&mut app2, MainSection::Optimize);
+    open_tab(&mut app2, Tab::Optimize);
     model2
         .lock()
         .unwrap()
@@ -2460,7 +2460,7 @@ fn flows_miui_preset_apply_refresh_failure_reports_summary_and_known_state() {
     let model = Arc::new(Mutex::new(DeviceModel::miui()));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
     app.handle_key(Key::Down);
     app.handle_key(Key::Down);
     app.handle_key(Key::Enter);
@@ -2515,7 +2515,7 @@ fn flows_miui_preset_apply_disconnect_mid_apply_keeps_partial_summary_and_routes
     let model = Arc::new(Mutex::new(device));
     let (fake, mut app) = make_app(&model);
     select_device_at(&mut app, 0);
-    open_main_section(&mut app, MainSection::Miui);
+    open_tab(&mut app, Tab::Miui);
     app.handle_key(Key::Down);
     app.handle_key(Key::Enter);
     assert_eq!(app.screen(), Screen::MiuiPreview);
@@ -2581,7 +2581,7 @@ fn flows_nonzero_user_id_pins_user_and_serial_for_all_operations() {
     select_device_at(&mut app, 0);
     assert_eq!(app.selected_device().unwrap().user_id, 10);
 
-    open_main_section(&mut app, MainSection::Apps);
+    open_tab(&mut app, Tab::Apps);
     assert_eq!(app.screen(), Screen::Apps);
 
     // Uninstall user app.
@@ -2605,8 +2605,8 @@ fn flows_nonzero_user_id_pins_user_and_serial_for_all_operations() {
 
     // Curated preset apply.
     app.handle_key(Key::Esc);
-    assert_eq!(app.screen(), Screen::Main);
-    open_main_section(&mut app, MainSection::Miui);
+    assert_eq!(app.screen(), Screen::Apps);
+    open_tab(&mut app, Tab::Miui);
     app.handle_key(Key::Down);
     app.handle_key(Key::Down);
     app.handle_key(Key::Enter);
